@@ -1,0 +1,24 @@
+image: Visual Studio 2022
+
+environment:
+  RDP_PASS: "Ppp000ppp000"
+  # بهتر است TS_AUTHKEY را در بخش Environment تنظیمات AppVeyor قرار دهی
+
+init:
+  - ps: |
+      net user Administrator $env:RDP_PASS
+      Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -name "fDenyTSConnections" -Value 0
+      Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+
+      $msiPath = "$env:TEMP\tailscale-setup.msi"
+      Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $msiPath
+      Start-Process msiexec.exe -ArgumentList "/i `"$msiPath`" /quiet /norestart" -Wait
+
+      $env:Path += ";C:\Program Files\Tailscale"
+      Start-Sleep -Seconds 5
+      tailscale up --authkey=$env:TS_AUTHKEY --hostname=appveyor-rdp
+
+build_script:
+  - ps: |
+      tailscale ip -4
+      Start-Sleep -Seconds 3000
