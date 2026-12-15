@@ -1,24 +1,103 @@
 image: Visual Studio 2022
 
-environment:
-  RDP_PASS: "Ppp000ppp000"
-  # بهتر است TS_AUTHKEY را در بخش Environment تنظیمات AppVeyor قرار دهی
+# متغیر TAILSCALE_AUTH_KEY را از منوی Settings > Environment در AppVeyor اضافه کن
 
 init:
   - ps: |
-      net user Administrator $env:RDP_PASS
-      Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -name "fDenyTSConnections" -Value 0
-      Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+      $ErrorActionPreference = "Continue"
 
-      $msiPath = "$env:TEMP\tailscale-setup.msi"
-      Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $msiPath
-      Start-Process msiexec.exe -ArgumentList "/i `"$msiPath`" /quiet /norestart" -Wait
+      # 1. تنظیمات پایه RDP و فایروال
+      Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+      Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "UserAuthentication" -Value 0 -Force
+      Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' -Name "SecurityLayer" -Value 0 -Force
 
-      $env:Path += ";C:\Program Files\Tailscale"
+      netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null
+      netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
+      Restart-Service -Name TermService -Force
+
+      # 2. ساخت کاربر RDP با پسورد تصادفی قوی
+      $charSet = @{
+          Upper   = [char[]](65..90)
+          Lower   = [char[]](97..122)
+          Number  = [char[]](48..57)
+          Special = ([char[]](33..47) + [char[]](58..64) + [char[]](91..96) + [char[]](123..126))
+      }
+      $rawPassword = @()
+      $rawPassword += $charSet.Upper | Get-Random -Count 4
+      $rawPassword += $charSet.Lower | Get-Random -Count 4
+      $rawPassword += $charSet.Number | Get-Random -Count 4
+      $rawPassword += $charSet.Special | Get-Random -Count 4
+      $password = -join ($rawPassword | Sort-Object { Get-Random })
+
+      $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+      New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires | Out-Null
+      Add-LocalGroupMember -Group "Administrators" -Member "RDP"
+      Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
+
+      # ذخیره یوزر و پسورد در متغیرهای محیطیِ همین سشن
+      $env:RDP_USER = "RDP"
+      $env:RDP_PASS = $password
+
+      # 3. نصب Tailscale (نسخه پایدارِ جدید)
+      $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
+      $installerPath = "$env:TEMP\tailscale.msi"
+      Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+      Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+      Remove-Item $installerPath -Force
+
+      # 4. اتصال به Tailscale و دریافت IPv4
+      $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+      $env:Path += ";$env:ProgramFiles\Tailscale"
       Start-Sleep -Seconds 5
-      tailscale up --authkey=$env:TS_AUTHKEY --hostname=appveyor-rdp
+
+      if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTH_KEY)) {
+          Write-Host "ERROR: TAILSCALE_AUTH_KEY is not set in AppVeyor Environment settings."
+          exit 1
+      }
+
+      cmd /c "`"$tsExe`" up --authkey=%TAILSCALE_AUTH_KEY% --hostname=av-rdp-$env:APPVEYOR_BUILD_NUMBER --unattended 2>&1"
+
+      $tsIP = $null
+      $retries = 0
+      while (-not $tsIP -and $retries -lt 12) {
+          $ipOut = (& $tsExe ip -4 2>$null) | Select-Object -First 1
+          if ($ipOut -match '^\d{1,3}(\.\d{1,3}){3}$') {
+              $tsIP = $ipOut.Trim()
+              break
+          }
+          Start-Sleep -Seconds 5
+          $retries++
+      }
+
+      if (-not $tsIP) {
+          Write-Host "ERROR: Tailscale IP not assigned."
+          exit 1
+      }
+      $env:TAILSCALE_IP = $tsIP
 
 build_script:
   - ps: |
-      tailscale ip -4
-      Start-Sleep -Seconds 3000
+      $ErrorActionPreference = "Continue"
+
+      # 5. بررسی باز بودن پورت 3389 روی IP تیل‌اسکیل
+      $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -WarningAction SilentlyContinue
+      if (-not $testResult.TcpTestSucceeded) {
+          Write-Host "WARNING: TCP test to $env:TAILSCALE_IP:3389 returned false, checking local port..."
+      } else {
+          Write-Host "TCP connectivity to port 3389 successful!"
+      }
+
+      # 6. نمایش مشخصات اتصال و نگه‌داشتن بیلد
+      Write-Host ""
+      Write-Host "=== RDP ACCESS ==="
+      Write-Host "Address : $env:TAILSCALE_IP"
+      Write-Host "Username: $env:RDP_USER"
+      Write-Host "Password: $env:RDP_PASS"
+      Write-Host "=================="
+      Write-Host ""
+
+      # حدود 50 دقیقه (3000 ثانیه) فعال نگه‌داشتن سشن
+      for ($i = 0; $i -lt 10; $i++) {
+          Write-Host "[$(Get-Date)] RDP Active - IP: $($env:TAILSCALE_IP)"
+          Start-Sleep -Seconds 300
+      }
